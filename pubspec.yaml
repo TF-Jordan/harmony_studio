@@ -1,0 +1,60 @@
+name: gesture_label
+description: Application Flutter pour la collecte et l'annotation de données gestuelles provenant de gants connectés interprétant la langue des signes.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # State management
+  provider: ^6.1.1
+
+  # Database
+  sqflite: ^2.3.0
+  sqflite_common_ffi: ^2.3.0+1
+  path: ^1.8.3
+  path_provider: ^2.1.1
+
+  # WebSocket
+  web_socket_channel: ^2.4.0
+
+  # Charts
+  fl_chart: ^0.65.0
+
+  # UI enhancements
+  cupertino_icons: ^1.0.6
+  google_fonts: ^6.1.0
+  flutter_animate: ^4.3.0
+
+  # File operations
+  share_plus: ^7.2.1
+  file_picker: ^10.3.7
+
+  # Utils
+  intl: ^0.18.1
+  uuid: ^4.2.1
+  collection: ^1.18.0
+
+  flutter_python_bridge: any
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.1
+
+flutter:
+  uses-material-design: true
+
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.otf
+        - asset: assets/fonts/Inter-Medium.otf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.otf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.otf
+          weight: 700
