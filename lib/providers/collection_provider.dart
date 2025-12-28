@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/models.dart';
+import '../models/differential_decoder.dart';
 import '../services/services.dart';
 
 /// États de la collecte
@@ -17,6 +18,8 @@ enum CollectionState {
 /// Provider gérant la collecte de données gestuelles
 class CollectionProvider extends ChangeNotifier {
   final WebSocketService _wsService;
+
+  static const Duration _dataNotifyInterval = Duration(milliseconds: 100);
 
   // Configuration
   int _targetSampleCount = 5;
@@ -32,6 +35,9 @@ class CollectionProvider extends ChangeNotifier {
   final List<DataPoint> _currentDataPoints = [];
   DateTime? _recordingStartTime;
   StreamSubscription<WebSocketEvent>? _dataSubscription;
+  StreamSubscription<DecodedPacket>? _binarySubscription;
+  Timer? _dataNotifyTimer;
+  DateTime _lastDataNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Label actuel
   String _currentLabel = '';
@@ -99,6 +105,7 @@ class CollectionProvider extends ChangeNotifier {
 
     // S'abonner aux données WebSocket
     _dataSubscription = _wsService.dataStream.listen(_onDataReceived);
+    _binarySubscription = _wsService.binaryDataStream.listen(_onBinaryDataReceived);
 
     notifyListeners();
   }
@@ -109,6 +116,8 @@ class CollectionProvider extends ChangeNotifier {
 
     _dataSubscription?.cancel();
     _dataSubscription = null;
+    _binarySubscription?.cancel();
+    _binarySubscription = null;
 
     // Calculer la durée
     final durationMs = currentRecordingDurationMs;
@@ -147,6 +156,7 @@ class CollectionProvider extends ChangeNotifier {
   /// Gestion des données WebSocket reçues pendant l'enregistrement
   void _onDataReceived(WebSocketEvent event) {
     if (!isRecording) return;
+    if (event.data['_binary'] == true) return;
 
     // Calculer le timestamp relatif
     final timestampMs = currentRecordingDurationMs;
@@ -156,8 +166,39 @@ class CollectionProvider extends ChangeNotifier {
     final dataPoint = _parseDataPoint(event.data, timestampMs);
     if (dataPoint != null) {
       _currentDataPoints.add(dataPoint);
-      notifyListeners();
+      _scheduleDataNotify();
     }
+  }
+
+  void _onBinaryDataReceived(DecodedPacket packet) {
+    if (!isRecording) return;
+
+    final timestampMs = currentRecordingDurationMs;
+    final dataPoint = DataPoint(
+      timestampMs: timestampMs,
+      leftHand: HandData.fromESPState(packet.esp1),
+      rightHand: HandData.fromESPState(packet.esp2),
+    );
+    _currentDataPoints.add(dataPoint);
+    _scheduleDataNotify();
+  }
+
+  void _scheduleDataNotify() {
+    if (!hasListeners) return;
+    final now = DateTime.now();
+    final elapsed = now.difference(_lastDataNotify);
+    if (elapsed >= _dataNotifyInterval) {
+      _lastDataNotify = now;
+      notifyListeners();
+      return;
+    }
+    if (_dataNotifyTimer != null) return;
+    _dataNotifyTimer = Timer(_dataNotifyInterval - elapsed, () {
+      _dataNotifyTimer = null;
+      if (!hasListeners) return;
+      _lastDataNotify = DateTime.now();
+      notifyListeners();
+    });
   }
 
   /// Parse les données brutes en DataPoint
@@ -217,6 +258,8 @@ class CollectionProvider extends ChangeNotifier {
   void reset() {
     _dataSubscription?.cancel();
     _dataSubscription = null;
+    _binarySubscription?.cancel();
+    _binarySubscription = null;
 
     _state = CollectionState.idle;
     _currentSampleIndex = 0;
@@ -250,6 +293,8 @@ class CollectionProvider extends ChangeNotifier {
     if (isRecording) {
       _dataSubscription?.cancel();
       _dataSubscription = null;
+      _binarySubscription?.cancel();
+      _binarySubscription = null;
       _currentDataPoints.clear();
       _recordingStartTime = null;
       _state = _samples.isEmpty ? CollectionState.idle : CollectionState.paused;
@@ -260,6 +305,8 @@ class CollectionProvider extends ChangeNotifier {
   @override
   void dispose() {
     _dataSubscription?.cancel();
+    _binarySubscription?.cancel();
+    _dataNotifyTimer?.cancel();
     super.dispose();
   }
 }

@@ -4,10 +4,13 @@ library;
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../services/websocket_service.dart';
+import '../models/differential_decoder.dart';
 
 /// Provider gérant la connexion WebSocket avec l'ESP32
 class ConnectionProvider extends ChangeNotifier {
   final WebSocketService _wsService = WebSocketService();
+
+  static const Duration _dataNotifyInterval = Duration(milliseconds: 100);
 
 
   // Configuration
@@ -31,7 +34,10 @@ class ConnectionProvider extends ChangeNotifier {
   // Subscriptions
   StreamSubscription<ConnectionStatus>? _statusSubscription;
   StreamSubscription<WebSocketEvent>? _dataSubscription;
+  StreamSubscription<DecodedPacket>? _binarySubscription;
   StreamSubscription<String>? _errorSubscription;
+  Timer? _dataNotifyTimer;
+  DateTime _lastDataNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Getters
   String get ipAddress => _ipAddress;
@@ -59,6 +65,7 @@ class ConnectionProvider extends ChangeNotifier {
   void initialize() {
     _statusSubscription = _wsService.statusStream.listen(_onStatusChanged);
     _dataSubscription = _wsService.dataStream.listen(_onDataReceived);
+    _binarySubscription = _wsService.binaryDataStream.listen(_onBinaryDataReceived);
     _errorSubscription = _wsService.errorStream.listen(_onError);
   }
 
@@ -99,9 +106,11 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Gestion des données reçues
   void _onDataReceived(WebSocketEvent event) {
-    _lastMessageTime = event.timestamp;
+    if (event.data['_binary'] == true) return;
+    final now = DateTime.now();
+    _latency = _lastMessageTime != null ? now.difference(_lastMessageTime!) : null;
+    _lastMessageTime = now;
     _lastData = event.data;
-    _latency = event.latency;
     _messageCount++;
 
     // Ajouter au buffer circulaire
@@ -110,7 +119,33 @@ class ConnectionProvider extends ChangeNotifier {
       _recentEvents.removeAt(0);
     }
 
-    notifyListeners();
+    _scheduleDataNotify();
+  }
+
+  void _onBinaryDataReceived(DecodedPacket packet) {
+    final now = DateTime.now();
+    _latency = _lastMessageTime != null ? now.difference(_lastMessageTime!) : null;
+    _lastMessageTime = now;
+    _messageCount++;
+    _scheduleDataNotify();
+  }
+
+  void _scheduleDataNotify() {
+    if (!hasListeners) return;
+    final now = DateTime.now();
+    final elapsed = now.difference(_lastDataNotify);
+    if (elapsed >= _dataNotifyInterval) {
+      _lastDataNotify = now;
+      notifyListeners();
+      return;
+    }
+    if (_dataNotifyTimer != null) return;
+    _dataNotifyTimer = Timer(_dataNotifyInterval - elapsed, () {
+      _dataNotifyTimer = null;
+      if (!hasListeners) return;
+      _lastDataNotify = DateTime.now();
+      notifyListeners();
+    });
   }
 
   /// Gestion des erreurs
@@ -139,7 +174,9 @@ class ConnectionProvider extends ChangeNotifier {
   void dispose() {
     _statusSubscription?.cancel();
     _dataSubscription?.cancel();
+    _binarySubscription?.cancel();
     _errorSubscription?.cancel();
+    _dataNotifyTimer?.cancel();
     _wsService.dispose();
     super.dispose();
   }

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/connection_provider.dart';
 import '../services/websocket_service.dart';
+import '../models/differential_decoder.dart';
 import '../models/sensor_data.dart';
 import '../widgets/sensor_chart.dart';
 import '../theme/app_theme.dart';
@@ -34,7 +35,11 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
   // Subscription au stream de données
   StreamSubscription<WebSocketEvent>? _dataSubscription;
   StreamSubscription<String>? _rawSubscription;
+  StreamSubscription<DecodedPacket>? _binarySubscription;
   WebSocketService? _currentService;
+  Timer? _uiUpdateTimer;
+  DateTime _lastUiUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _uiUpdateInterval = Duration(milliseconds: 33);
 
   // Debug
   String? _lastRawMessage;
@@ -42,7 +47,7 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
   int _parseSuccessCount = 0;
   int _parseFailCount = 0;
   int _rawMessageCount = 0;
-  bool _showDebug = true;
+  bool _showDebug = false;
 
   @override
   void didChangeDependencies() {
@@ -66,6 +71,9 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
     // S'abonner au stream de données parsées
     _dataSubscription = wsService.dataStream.listen(
       (event) {
+        if (event.data['_binary'] == true) {
+          return;
+        }
         _processData(event.data);
       },
       onError: (error) {
@@ -73,20 +81,14 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
       },
     );
 
-    // S'abonner aussi aux messages bruts pour debug
-    _rawSubscription = wsService.rawMessageStream.listen(
-      (raw) {
-        if (mounted) {
-          _rawMessageCount++;
-          setState(() {
-            _lastRawMessage = raw.length > 300 ? '${raw.substring(0, 300)}...' : raw;
-          });
-        }
-      },
+    _binarySubscription = wsService.binaryDataStream.listen(
+      _processPacket,
       onError: (error) {
-        debugPrint('[VisualizationPanel] Erreur rawStream: $error');
+        debugPrint('[VisualizationPanel] Erreur binaryDataStream: $error');
       },
     );
+
+    _updateRawSubscription(wsService);
 
     debugPrint('[VisualizationPanel] Subscriptions initialisées');
   }
@@ -94,13 +96,17 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
   void _cancelSubscriptions() {
     _dataSubscription?.cancel();
     _dataSubscription = null;
+    _binarySubscription?.cancel();
+    _binarySubscription = null;
     _rawSubscription?.cancel();
     _rawSubscription = null;
+    _currentService?.setRawDebugEnabled(false);
   }
 
   @override
   void dispose() {
     _cancelSubscriptions();
+    _uiUpdateTimer?.cancel();
     _leftGyroHistory.clear();
     _rightGyroHistory.clear();
     _leftAccelHistory.clear();   // NOUVELLE LIGNE
@@ -108,6 +114,75 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
     super.dispose();
   }
 
+  void _updateRawSubscription(WebSocketService wsService) {
+    if (_showDebug) {
+      if (_rawSubscription == null) {
+        _rawSubscription = wsService.rawMessageStream.listen(
+          (raw) {
+            if (!mounted) return;
+            _rawMessageCount++;
+            _lastRawMessage = raw.length > 300 ? '${raw.substring(0, 300)}...' : raw;
+            _scheduleUiUpdate();
+          },
+          onError: (error) {
+            debugPrint('[VisualizationPanel] Erreur rawStream: $error');
+          },
+        );
+      }
+      wsService.setRawDebugEnabled(true);
+    } else {
+      wsService.setRawDebugEnabled(false);
+      _rawSubscription?.cancel();
+      _rawSubscription = null;
+    }
+  }
+
+  void _toggleDebug() {
+    setState(() => _showDebug = !_showDebug);
+    final wsService = _currentService;
+    if (wsService != null) {
+      _updateRawSubscription(wsService);
+    }
+  }
+
+  void _scheduleUiUpdate() {
+    if (!mounted) return;
+    final now = DateTime.now();
+    final elapsed = now.difference(_lastUiUpdate);
+    if (elapsed >= _uiUpdateInterval) {
+      _lastUiUpdate = now;
+      setState(() {});
+      return;
+    }
+    if (_uiUpdateTimer != null) return;
+    _uiUpdateTimer = Timer(_uiUpdateInterval - elapsed, () {
+      _uiUpdateTimer = null;
+      if (!mounted) return;
+      _lastUiUpdate = DateTime.now();
+      setState(() {});
+    });
+  }
+
+  void _processPacket(DecodedPacket packet) {
+    if (!mounted) return;
+
+    _leftHand = HandData.fromESPState(packet.esp1);
+    _rightHand = HandData.fromESPState(packet.esp2);
+
+    _leftGyroHistory.add(_leftHand.gyro);
+    _rightGyroHistory.add(_rightHand.gyro);
+    _leftAccelHistory.add(_leftHand.accel);
+    _rightAccelHistory.add(_rightHand.accel);
+
+    _trimHistory(_leftGyroHistory);
+    _trimHistory(_rightGyroHistory);
+    _trimHistory(_leftAccelHistory);
+    _trimHistory(_rightAccelHistory);
+
+    _parseSuccessCount++;
+    _lastParseError = null;
+    _scheduleUiUpdate();
+  }
 
   void _processData(Map<String, dynamic> data) {
     if (!mounted) return;
@@ -263,9 +338,7 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
       _lastParseError = error;
     }
 
-    if (mounted) {
-      setState(() {});
-    }
+    _scheduleUiUpdate();
   }
 
   HandData _parseHandData(Map<String, dynamic> data) {
@@ -435,7 +508,7 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
                 _showDebug ? Icons.bug_report : Icons.bug_report_outlined,
                 color: _showDebug ? AppColors.warning : null,
               ),
-              onPressed: () => setState(() => _showDebug = !_showDebug),
+              onPressed: _toggleDebug,
               tooltip: 'Afficher/masquer debug',
             ),
             if (_leftGyroHistory.isNotEmpty)
@@ -531,7 +604,7 @@ class _VisualizationPanelState extends State<VisualizationPanel> {
               color: _showDebug ? AppColors.warning : null,
               size: 20,
             ),
-            onPressed: () => setState(() => _showDebug = !_showDebug),
+            onPressed: _toggleDebug,
             tooltip: 'Afficher/masquer debug',
           ),
           const SizedBox(width: AppSpacing.sm),

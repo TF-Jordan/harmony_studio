@@ -4,6 +4,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/differential_decoder.dart';
@@ -60,6 +61,9 @@ class WebSocketEvent {
 /// Service de connexion WebSocket avec l'ESP32
 /// Supporte le protocole binaire différentiel des gants
 class WebSocketService {
+  final bool emitLegacyBinaryData;
+  bool _rawDebugEnabled;
+
   WebSocketChannel? _channel;
   ConnectionStatus _status = ConnectionStatus.disconnected;
   WebSocketConfig? _config;
@@ -88,12 +92,18 @@ class WebSocketService {
   int _textMessageCount = 0;
   int _decodeErrorCount = 0;
 
+  WebSocketService({
+    this.emitLegacyBinaryData = false,
+    bool rawDebugEnabled = false,
+  }) : _rawDebugEnabled = rawDebugEnabled;
+
   // Getters
   ConnectionStatus get status => _status;
   WebSocketConfig? get config => _config;
   String? get lastError => _lastError;
   DateTime? get lastMessageTime => _lastMessageTime;
   bool get isConnected => _status == ConnectionStatus.connected;
+  bool get rawDebugEnabled => _rawDebugEnabled;
 
   // Statistiques
   int get binaryMessageCount => _binaryMessageCount;
@@ -113,6 +123,10 @@ class WebSocketService {
   Stream<String> get errorStream => _errorController.stream;
   Stream<String> get rawMessageStream => _rawMessageController.stream;
   Stream<Uint8List> get rawBinaryStream => _rawBinaryController.stream;
+
+  void setRawDebugEnabled(bool enabled) {
+    _rawDebugEnabled = enabled;
+  }
 
   /// Latence estimée basée sur le dernier message
   Duration? get estimatedLatency {
@@ -213,8 +227,14 @@ class WebSocketService {
         _lastMessageTime != null ? now.difference(_lastMessageTime!) : null;
     _lastMessageTime = now;
 
-    if (message is List<int>) {
-      // Message binaire - Protocole différentiel ESP32
+    if (message is ByteBuffer) {
+      // Message binaire (web)
+      _handleBinaryMessage(message.asUint8List(), now, latency);
+    } else if (message is Uint8List) {
+      // Message binaire (mobile/desktop)
+      _handleBinaryMessage(message, now, latency);
+    } else if (message is List<int>) {
+      // Message binaire (fallback)
       _handleBinaryMessage(Uint8List.fromList(message), now, latency);
     } else if (message is String) {
       // Message texte - JSON (compatibilité)
@@ -226,10 +246,18 @@ class WebSocketService {
   void _handleBinaryMessage(Uint8List data, DateTime now, Duration? latency) {
     _binaryMessageCount++;
 
-    // Émettre les données brutes pour debug
-    _rawBinaryController.add(data);
-    _rawMessageController.add(
-        '[BIN ${data.length}B] ${DifferentialDecoder.bytesToHex(data)}');
+    // Émettre les données brutes pour debug si demandé
+    if (_rawDebugEnabled &&
+        (_rawBinaryController.hasListener || _rawMessageController.hasListener)) {
+      if (_rawBinaryController.hasListener) {
+        _rawBinaryController.add(data);
+      }
+      if (_rawMessageController.hasListener) {
+        _rawMessageController.add(
+          '[BIN ${data.length}B] ${DifferentialDecoder.bytesToHex(data)}',
+        );
+      }
+    }
 
     try {
       // Décoder le paquet différentiel
@@ -238,46 +266,48 @@ class WebSocketService {
       // Émettre le paquet décodé
       _binaryDataController.add(packet);
 
-      // Convertir en format compatible avec l'ancien système
-      final esp1 = packet.esp2;
-      final esp2 = packet.esp1;
+      if (emitLegacyBinaryData && _dataController.hasListener) {
+        // Convertir en format compatible avec l'ancien système
+        final esp1 = packet.esp1;
+        final esp2 = packet.esp2;
 
-      _dataController.add(WebSocketEvent(
-        timestamp: now,
-        data: {
-          'left_hand': {
-            'gyro': {
-              'x': esp1.gyro.x.toDouble(),
-              'y': esp1.gyro.y.toDouble(),
-              'z': esp1.gyro.z.toDouble(),
+        _dataController.add(WebSocketEvent(
+          timestamp: now,
+          data: {
+            'left_hand': {
+              'gyro': {
+                'x': esp1.gyro.x.toDouble(),
+                'y': esp1.gyro.y.toDouble(),
+                'z': esp1.gyro.z.toDouble(),
+              },
+              'accel': {
+                'x': esp1.accel.x.toDouble(),
+                'y': esp1.accel.y.toDouble(),
+                'z': esp1.accel.z.toDouble(),
+              },
+              'flex_sensors': esp1.flex,
             },
-            'accel': {
-              'x': esp1.accel.x.toDouble(),
-              'y': esp1.accel.y.toDouble(),
-              'z': esp1.accel.z.toDouble(),
+            'right_hand': {
+              'gyro': {
+                'x': esp2.gyro.x.toDouble(),
+                'y': esp2.gyro.y.toDouble(),
+                'z': esp2.gyro.z.toDouble(),
+              },
+              'accel': {
+                'x': esp2.accel.x.toDouble(),
+                'y': esp2.accel.y.toDouble(),
+                'z': esp2.accel.z.toDouble(),
+              },
+              'flex_sensors': esp2.flex,
             },
-            'flex_sensors': esp1.flex,
+            '_binary': true,
+            '_timestamp': packet.timestamp,
+            '_bitmask': packet.bitmask.toMap(),
+            '_packetNumber': packet.packetNumber,
           },
-          'right_hand': {
-            'gyro': {
-              'x': esp2.gyro.x.toDouble(),
-              'y': esp2.gyro.y.toDouble(),
-              'z': esp2.gyro.z.toDouble(),
-            },
-            'accel': {
-              'x': esp2.accel.x.toDouble(),
-              'y': esp2.accel.y.toDouble(),
-              'z': esp2.accel.z.toDouble(),
-            },
-            'flex_sensors': esp2.flex,
-          },
-          '_binary': true,
-          '_timestamp': packet.timestamp,
-          '_bitmask': packet.bitmask.toMap(),
-          '_packetNumber': packet.packetNumber,
-        },
-        latency: latency,
-      ));
+          latency: latency,
+        ));
+      }
     } catch (e) {
       _decodeErrorCount++;
       debugPrint('[WebSocketService] Erreur décodage binaire: $e');
@@ -288,7 +318,9 @@ class WebSocketService {
   /// Gestion des messages texte (JSON)
   void _handleTextMessage(String message, DateTime now, Duration? latency) {
     _textMessageCount++;
-    _rawMessageController.add(message);
+    if (_rawDebugEnabled && _rawMessageController.hasListener) {
+      _rawMessageController.add(message);
+    }
 
     try {
       final data = jsonDecode(message) as Map<String, dynamic>;
